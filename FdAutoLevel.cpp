@@ -17,6 +17,7 @@
 #include "ofxMultiThread.h"
 #include "ofxTimeLine.h"
 #include "FdCore.hpp"
+#include "FdCurveData.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -215,6 +216,36 @@ static std::string getStringParam(OfxParamHandle param, OfxTime time) {
 static const char* kDefaultCurvePath =
     "C:\\Users\\20124\\Doubao\\chats\\2026-12-23\\new-chat-3\\费大厨探店_90秒原声版_9x16_angle.csv";
 
+static void debugLog(const std::string& line) {
+    static std::mutex logMtx;
+    std::lock_guard<std::mutex> lock(logMtx);
+    static int count = 0;
+    if (count > 400) return;
+    ++count;
+    const char* logPath = "C:\\Users\\20124\\Doubao\\chats\\2026-12-23\\new-chat-3\\FdAutoLevel_debug.log";
+    FILE* fp = nullptr;
+#ifdef _WIN32
+    if (fopen_s(&fp, logPath, "a") != 0) fp = nullptr;
+#else
+    fp = std::fopen(logPath, "a");
+#endif
+    if (fp) {
+        std::fprintf(fp, "%s\n", line.c_str());
+        std::fclose(fp);
+    }
+}
+
+static void loadEmbeddedCurveLocked(InstanceData* data) {
+    CurveData& cv = data->curve;
+    cv = CurveData();
+    cv.path = "<embedded>";
+    cv.attempted = true;
+    if (kFdEmbeddedCurveCount <= 0) return;
+    cv.t.assign(kFdEmbeddedCurveT, kFdEmbeddedCurveT + kFdEmbeddedCurveCount);
+    cv.a.assign(kFdEmbeddedCurveA, kFdEmbeddedCurveA + kFdEmbeddedCurveCount);
+    cv.loaded = !cv.t.empty();
+}
+
 static unsigned long long fileMtimeUtf8(const std::string& path) {
 #ifdef _WIN32
     int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
@@ -410,7 +441,7 @@ static OfxStatus describeInContext(OfxImageEffectHandle effect, OfxPropertySetHa
     defineBoolParam(paramSet, "showGuides", "显示参考线", 0,
                     "叠加两条水平参考线，方便确认画面是否水平。");
     defineStringParam(paramSet, "curveFile", "角度曲线 CSV 文件", kDefaultCurvePath,
-                      "第一遍分析生成的时间-角度曲线（time_sec,angle_deg）。留空则使用内置逐帧检测。");
+                      "第一遍生成的时间-角度曲线。留空同样使用默认/内置曲线；填 - 使用内置逐帧检测。");
     defineDoubleParam(paramSet, "curveOffset", "曲线时间偏移 (秒)", 0.0, -36000.0, 36000.0,
                       "曲线时间偏移。留 0 时自动适配 Resolve 时间线起点（如 01:00:00:00）。");
 
@@ -462,6 +493,12 @@ static OfxStatus createInstance(OfxImageEffectHandle effect) {
     }
 
     gPropHost->propSetPointer(effectProps, kOfxPropInstanceData, 0, (void*)data);
+    {
+        char buf[300];
+        std::snprintf(buf, sizeof(buf), "v2 createInstance bounds=%d first=%.2f last=%.2f",
+                      data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast);
+        debugLog(buf);
+    }
     return kOfxStatOK;
 }
 
@@ -607,20 +644,34 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
         int showGuides = getIntParam(data->showGuidesParam, time);
 
         double autoAngle = 0.0;
+        double curveLocalT = 0.0;
+        bool curveSampled = false;
+        bool curveUsed = false;
+        std::string rawCurvePath;
+        std::string curveSource = "detector";
         if (autoLevel) {
-            std::string curvePath = getStringParam(data->curveFileParam, time);
+            rawCurvePath = getStringParam(data->curveFileParam, time);
             double curveOffset = getDoubleParam(data->curveOffsetParam, time);
-            bool curveUsed = false;
-            if (!curvePath.empty()) {
+            bool forceDetector = (rawCurvePath == "-");
+            std::string curvePath = rawCurvePath.empty() ? std::string(kDefaultCurvePath) : rawCurvePath;
+            if (!forceDetector) {
                 std::lock_guard<std::mutex> lock(data->mtx);
                 loadCurveLocked(data, curvePath);
+                if (!data->curve.loaded) {
+                    // Loaded fallback: the default curve is embedded in the DLL
+                    // so this project works even if the external CSV path fails
+                    // or the host truncates non-ASCII path strings.
+                    loadEmbeddedCurveLocked(data);
+                }
                 if (data->curve.loaded) {
-                    double localT = mapCurveTime(data, time, curveOffset);
+                    curveLocalT = mapCurveTime(data, time, curveOffset);
                     bool ok = false;
-                    double a = sampleCurveLocked(data, localT, &ok);
+                    double a = sampleCurveLocked(data, curveLocalT, &ok);
                     if (ok) {
                         autoAngle = a;
                         curveUsed = true;
+                        curveSampled = true;
+                        curveSource = data->curve.path;
                     }
                 }
             }
@@ -646,6 +697,19 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
         }
 
         double finalAngle = std::clamp(autoAngle * strength + fineTune, -35.0, 35.0);
+        {
+            static int renderLogCount = 0;
+            int rc = renderLogCount++;
+            if (rc < 80 || (rc % 500) == 0) {
+                char buf[700];
+                std::snprintf(buf, sizeof(buf),
+                    "v2 render#%d t=%.3f bounds=%d first=%.2f last=%.2f raw=[%s] usedCurve=%d src=[%s] curveT=%.3f auto=%.3f final=%.3f",
+                    rc, time, data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast,
+                    rawCurvePath.c_str(), curveUsed ? 1 : 0, curveSource.c_str(),
+                    curveLocalT, autoAngle, finalAngle);
+                debugLog(buf);
+            }
+        }
         double scale = zoom;
         if (autoZoom) {
             scale *= fd::computeAutoScale((double)srcW, (double)srcH, finalAngle);
@@ -710,7 +774,7 @@ static OfxPlugin fdAutoLevelPlugin = {
     kOfxImageEffectPluginApi,
     1,
     "com.buerjia.FdAutoLevel",
-    1,
+    2,
     0,
     setHost,
     pluginMain
