@@ -27,11 +27,6 @@ static OfxParameterSuiteV1* gParamHost = nullptr;
 static OfxMemorySuiteV1* gMemoryHost = nullptr;
 static OfxMultiThreadSuiteV1* gThreadHost = nullptr;
 
-struct CachedAngle {
-    double angle = 0.0;
-    bool valid = false;
-};
-
 struct InstanceData {
     OfxImageClipHandle sourceClip = nullptr;
     OfxImageClipHandle outputClip = nullptr;
@@ -46,7 +41,10 @@ struct InstanceData {
     OfxParamHandle showGuidesParam = nullptr;
 
     std::mutex mtx;
-    std::map<double, CachedAngle> cache;
+    // Per-clip locked angle: detect once, then keep it fixed for the whole clip
+    // so frame-to-frame detection noise cannot make the image shiver.
+    bool hasStableAngle = false;
+    double stableAngle = 0.0;
 };
 
 static InstanceData* getInstanceData(OfxImageEffectHandle effect) {
@@ -58,10 +56,11 @@ static InstanceData* getInstanceData(OfxImageEffectHandle effect) {
     return data;
 }
 
-static void clearCache(InstanceData* data) {
+static void resetStableAngle(InstanceData* data) {
     if (!data) return;
     std::lock_guard<std::mutex> lock(data->mtx);
-    data->cache.clear();
+    data->hasStableAngle = false;
+    data->stableAngle = 0.0;
 }
 
 static void setStringProp(OfxPropertySetHandle props, const char* name, int index, const char* value) {
@@ -169,8 +168,8 @@ static OfxStatus describeInContext(OfxImageEffectHandle effect, OfxPropertySetHa
                       "在自动角度基础上手动增减角度，正值=逆时针校正。");
     defineDoubleParam(paramSet, "strength", "调平强度", 1.0, 0.0, 1.0,
                       "自动角度的采用比例，0=不自动校正。");
-    defineDoubleParam(paramSet, "smoothing", "角度平滑", 0.70, 0.0, 0.95,
-                      "相邻帧之间角度的平滑程度，越大越稳。");
+    defineDoubleParam(paramSet, "smoothing", "防抖锁定", 0.70, 0.0, 0.95,
+                      "大于0时锁定首次检测角度，整段保持稳定不抖动；设为0则逐帧跟随检测。");
     defineBoolParam(paramSet, "autoZoom", "自动放大填满", 1,
                     "自动放大画面，遮住旋转后露出的黑边。");
     defineDoubleParam(paramSet, "zoom", "额外缩放", 1.0, 1.0, 2.0,
@@ -275,14 +274,24 @@ static OfxStatus isIdentity(OfxImageEffectHandle effect, OfxPropertySetHandle in
 
 static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs,
                                  OfxPropertySetHandle outArgs) {
+    (void)outArgs;
     InstanceData* data = getInstanceData(effect);
-    if (data) clearCache(data);
+    if (!data || !inArgs || !gPropHost) return kOfxStatOK;
+
+    char* changed = nullptr;
+    gPropHost->propGetString(inArgs, kOfxPropName, 0, &changed);
+    if (changed && (std::strcmp(changed, "autoLevel") == 0 ||
+                    std::strcmp(changed, "maxAngle") == 0 ||
+                    std::strcmp(changed, "smoothing") == 0)) {
+        resetStableAngle(data);
+    }
     return kOfxStatOK;
 }
 
 static OfxStatus purgeCaches(OfxImageEffectHandle effect) {
-    InstanceData* data = getInstanceData(effect);
-    if (data) clearCache(data);
+    // Keep the locked per-clip angle across Resolve cache purges; otherwise
+    // playback can re-detect a different angle and make the frame jump.
+    (void)effect;
     return kOfxStatOK;
 }
 
@@ -349,36 +358,18 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
         double autoAngle = 0.0;
         if (autoLevel) {
             fd::DetectResult det = fd::detectHorizon(src, srcW, srcH, srcRowBytes, maxAngle);
-            double rawAngle = det.valid ? det.angleDeg : 0.0;
+            std::lock_guard<std::mutex> lock(data->mtx);
 
-            {
-                std::lock_guard<std::mutex> lock(data->mtx);
-                double key = time;
-                auto it = data->cache.find(key);
-                if (it != data->cache.end()) {
-                    autoAngle = it->second.angle;
-                } else {
-                    bool hasPrev = false;
-                    double prevAngle = 0.0;
-                    auto itPrev = data->cache.lower_bound(key);
-                    if (itPrev != data->cache.begin()) {
-                        --itPrev;
-                        if (key - itPrev->first <= 0.20) {
-                            hasPrev = true;
-                            prevAngle = itPrev->second.angle;
-                        }
-                    }
-
-                    if (det.valid) {
-                        autoAngle = hasPrev ? (smoothing * prevAngle + (1.0 - smoothing) * rawAngle)
-                                            : rawAngle;
-                    } else {
-                        autoAngle = hasPrev ? prevAngle : 0.0;
-                    }
-
-                    data->cache.emplace(key, CachedAngle{autoAngle, det.valid});
-                    while (data->cache.size() > 8192) data->cache.erase(data->cache.begin());
+            if (smoothing <= 0.05) {
+                // Explicitly disable hold: follow detection every frame.
+                autoAngle = det.valid ? det.angleDeg : 0.0;
+            } else {
+                // Default stable mode: lock the first valid detection for the entire clip.
+                if (det.valid && !data->hasStableAngle) {
+                    data->stableAngle = det.angleDeg;
+                    data->hasStableAngle = true;
                 }
+                autoAngle = data->hasStableAngle ? data->stableAngle : 0.0;
             }
         }
 
