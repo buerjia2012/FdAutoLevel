@@ -347,23 +347,18 @@ static double sampleCurveLocked(const InstanceData* data, double t, bool* ok) {
 
 static double mapCurveTime(const InstanceData* data, double timeFrames, double offset, double fps) {
     if (fps < 1.0 || fps > 240.0) fps = 24.0;
+    if (!std::isfinite(offset)) offset = 0.0;
+    // Extreme offsets are almost always an accidental slider drag (e.g. 36000 s)
+    // and would freeze the curve at its last sample. Ignore them.
+    if (std::abs(offset) > 600.0) offset = 0.0;
     const double timeSec = timeFrames / fps;
     if (data->haveTimelineBounds) {
         double cand = (timeFrames - data->timelineFirst) / fps + offset;
         double dur = data->curve.loaded && !data->curve.t.empty() ? data->curve.t.back() : 1e9;
         if (cand >= -1.0 && cand <= dur + 5.0) return cand;
     }
-    double base = timeSec + offset;
-    if (data->curve.loaded && !data->curve.t.empty()) {
-        double dur = data->curve.t.back();
-        // Fallback for hosts that report timeline time in seconds already.
-        if (base > dur + 2.0 && base < 20000.0) {
-            double wholeHours = std::floor(base / 3600.0) * 3600.0;
-            double cand = base - wholeHours;
-            if (cand >= -1.0 && cand <= dur + 2.0) return cand;
-        }
-    }
-    return base;
+    // v3 verified Resolve passes frame numbers here; no hourly wrap-around.
+    return timeSec + offset;
 }
 
 static double getHostFrameRate(OfxImageEffectHandle effect, InstanceData* data,
@@ -467,8 +462,8 @@ static OfxStatus describeInContext(OfxImageEffectHandle effect, OfxPropertySetHa
                     "叠加两条水平参考线，方便确认画面是否水平。");
     defineStringParam(paramSet, "curveFile", "角度曲线 CSV 文件", kDefaultCurvePath,
                       "第一遍生成的时间-角度曲线。留空同样使用默认/内置曲线；填 - 使用内置逐帧检测。");
-    defineDoubleParam(paramSet, "curveOffset", "曲线时间偏移 (秒)", 0.0, -36000.0, 36000.0,
-                      "曲线时间偏移。留 0 时自动适配 Resolve 时间线起点（如 01:00:00:00）。");
+    defineDoubleParam(paramSet, "curveOffset", "曲线时间偏移 (秒，保持 0)", 0.0, -36000.0, 36000.0,
+                      "一般保持 0 即可；异常大值会被自动忽略。只有片段不在时间线 0 点时才用于手动对齐。");
 
     gParamHost->paramDefine(paramSet, kOfxParamTypePage, "MainPage", &props);
     if (props) {
@@ -520,7 +515,7 @@ static OfxStatus createInstance(OfxImageEffectHandle effect) {
     gPropHost->propSetPointer(effectProps, kOfxPropInstanceData, 0, (void*)data);
     {
         char buf[300];
-        std::snprintf(buf, sizeof(buf), "v3 createInstance bounds=%d first=%.2f last=%.2f",
+        std::snprintf(buf, sizeof(buf), "v4 createInstance bounds=%d first=%.2f last=%.2f",
                       data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast);
         debugLog(buf);
     }
@@ -673,12 +668,14 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
         double timeSec = time / hostFps;
         double autoAngle = 0.0;
         double curveLocalT = 0.0;
+        double curveOffset = 0.0;
         bool curveUsed = false;
         std::string rawCurvePath;
         std::string curveSource = "detector";
         if (autoLevel) {
             rawCurvePath = getStringParam(data->curveFileParam, time);
-            double curveOffset = getDoubleParam(data->curveOffsetParam, time);
+            curveOffset = getDoubleParam(data->curveOffsetParam, time);
+            if (!std::isfinite(curveOffset) || std::abs(curveOffset) > 600.0) curveOffset = 0.0;
             bool forceDetector = (rawCurvePath == "-");
             std::string curvePath = rawCurvePath.empty() ? std::string(kDefaultCurvePath) : rawCurvePath;
             if (!forceDetector) {
@@ -729,8 +726,8 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
             if (rc < 80 || (rc % 500) == 0) {
                 char buf[700];
                 std::snprintf(buf, sizeof(buf),
-                    "v3 render#%d t=%.3f fps=%.2f sec=%.3f bounds=%d first=%.2f last=%.2f raw=[%s] usedCurve=%d src=[%s] curveT=%.3f auto=%.3f final=%.3f",
-                    rc, time, hostFps, timeSec, data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast,
+                    "v4 render#%d t=%.3f fps=%.2f sec=%.3f off=%.2f bounds=%d first=%.2f last=%.2f raw=[%s] usedCurve=%d src=[%s] curveT=%.3f auto=%.3f final=%.3f",
+                    rc, time, hostFps, timeSec, curveOffset, data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast,
                     rawCurvePath.c_str(), curveUsed ? 1 : 0, curveSource.c_str(),
                     curveLocalT, autoAngle, finalAngle);
                 debugLog(buf);
@@ -800,7 +797,7 @@ static OfxPlugin fdAutoLevelPlugin = {
     kOfxImageEffectPluginApi,
     1,
     "com.buerjia.FdAutoLevel",
-    3,
+    4,
     0,
     setHost,
     pluginMain

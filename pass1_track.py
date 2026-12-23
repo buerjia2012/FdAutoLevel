@@ -37,6 +37,18 @@ def detect_anchor(rgba_path, sw, sh):
     return float(m.group(1))
 
 
+def detect_anchor_at(frame, width, raw_path):
+    """Resize a frame to `width` and run the anchor detector."""
+    h0, w0 = frame.shape[:2]
+    sw = int(width)
+    sh = max(12, int(round(h0 * sw / w0)))
+    small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+    rgba = np.ones((sh, sw, 4), np.float32)
+    rgba[..., :3] = small.astype(np.float32)[..., ::-1] / 255.0
+    rgba.tofile(raw_path)
+    return detect_anchor(raw_path, sw, sh)
+
+
 def gaussian_smooth(arr, sigma):
     if len(arr) < 3 or sigma <= 0:
         return np.asarray(arr, dtype=np.float64)
@@ -65,15 +77,18 @@ def main():
     sample_step = max(1, int(round(fps / args.fps)))
     out_fps = fps / sample_step
     anchor_every = max(1, int(round(args.anchor * out_fps)))
+    anchor_every600 = max(1, int(round(0.25 * out_fps)))
     print(f"video {os.path.basename(args.video)} {fps:.3f}fps {total_frames} frames {duration:.2f}s -> analyze {out_fps:.2f}fps")
 
     raw_path = os.path.join(tempfile.gettempdir(), "fd_track_anchor.raw")
+    raw_path600 = os.path.join(tempfile.gettempdir(), "fd_track_anchor600.raw")
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
     # Per-sample data
     times = []
     rel = []          # integrated KLT roll relative to shot start
-    anchors = []      # anchor angle or None
+    anchors = []      # 360-wide anchor angle or None (fast baseline)
+    anchors600 = []   # 600-wide fallback anchor for shots where 360 finds nothing
     shots = []        # shot id per sample
     shot_id = 0
 
@@ -152,17 +167,24 @@ def main():
 
             cur_rel += delta_deg
 
-            # Sparse absolute anchor from C++ vertical vanishing point detector
+            # Sparse absolute anchor from C++ vertical vanishing point detector.
+            # 360 wide is fast for long architectural lines. At 600 wide, shorter
+            # vertical structures become visible, so it is used as a per-shot
+            # fallback when the 360-wide pass finds no reliable cluster.
             anchor_val = None
+            anchor_val600 = None
             if sample_idx % anchor_every == 0:
                 rgba = np.ones((sh, sw, 4), np.float32)
                 rgba[..., :3] = small.astype(np.float32)[..., ::-1] / 255.0
                 rgba.tofile(raw_path)
                 anchor_val = detect_anchor(raw_path, sw, sh)
+            if sample_idx % anchor_every600 == 0:
+                anchor_val600 = detect_anchor_at(frame, 600, raw_path600)
 
             times.append(frame_idx / fps)
             rel.append(cur_rel)
             anchors.append(anchor_val)
+            anchors600.append(anchor_val600)
             shots.append(shot_id)
 
             prev_gray = gray
@@ -228,22 +250,20 @@ def main():
             keep = np.abs(arr - med2) <= max_dev
         return keep
 
-    for sid in uniq:
+    def build_shot(sid, anc_source, max_dev):
         idxs = np.where(shots == sid)[0]
         if len(idxs) == 0:
-            continue
+            return None, "EMPTY"
         t0_s, t1_s = times[idxs[0]], times[idxs[-1]]
-        anc_idx = [k for k in idxs if anchors[k] is not None]
+        anc_idx = [k for k in idxs if anc_source[k] is not None]
         if len(anc_idx) < 1:
-            print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s : NO ANCHOR -> 0 deg")
-            continue
+            return None, f"NO ANCHOR ({t0_s:6.2f}-{t1_s:6.2f}s)"
 
-        a_all = np.array([anchors[k] for k in anc_idx], dtype=np.float64)
-        keep = shuffle_clean(a_all) & (np.abs(a_all) <= 6.0)
+        a_all = np.array([anc_source[k] for k in anc_idx], dtype=np.float64)
+        keep = shuffle_clean(a_all, max_dev=max_dev) & (np.abs(a_all) <= 6.0)
         clean = [(anc_idx[j], float(a_all[j])) for j in range(len(anc_idx)) if keep[j]]
         if not clean:
-            print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s : ALL ANCHORS REJECTED -> 0 deg")
-            continue
+            return None, f"raw={len(anc_idx):3d} ALL ANCHORS REJECTED"
 
         # 3-tap median filter on cleaned anchor angles: removes single noisy
         # readings while preserving a linear roll ramp unchanged.
@@ -268,8 +288,7 @@ def main():
         clusters.append(cur)
         clusters = [cl for cl in clusters if len(cl) >= 2]
         if not clusters:
-            print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s : NO ANCHOR CLUSTER -> 0 deg")
-            continue
+            return None, f"raw={len(anc_idx):3d} clean={len(clean):3d} NO ANCHOR CLUSTER"
 
         shot_out = np.zeros(len(idxs), dtype=np.float64)
         for cl in clusters:
@@ -303,7 +322,7 @@ def main():
                     dev = float(np.clip(pred - lin, -0.6, 0.6))
                     base = lin + dev * math.sin(math.pi * u)
                 # Fade only at internal cluster edges; at shot boundaries the
-            # correction is active immediately (no forced ramp from zero).
+                # correction is active immediately (no forced ramp from zero).
                 edges = []
                 if fade_in > 0:
                     edges.append(t - support_t0)
@@ -318,11 +337,32 @@ def main():
                 shot_out[local_pos] = base * w
 
         shot_out = np.clip(shot_out, -12.0, 12.0)
+        msg = (f"raw={len(anc_idx):3d} clean={len(clean):3d} "
+               f"clusters={len(clusters)} range=({shot_out.min():+.2f},{shot_out.max():+.2f})")
+        return shot_out, msg
+
+    for sid in uniq:
+        idxs = np.where(shots == sid)[0]
+        if len(idxs) == 0:
+            continue
+        t0_s, t1_s = times[idxs[0]], times[idxs[-1]]
+        shot_out, msg = build_shot(sid, anchors, 2.2)
+        used_res = "360"
+        if shot_out is None:
+            shot_out, msg600 = build_shot(sid, anchors600, 2.5)
+            if shot_out is not None:
+                msg = msg600
+                used_res = "600"
+            else:
+                msg = f"{msg}; {msg600}"
+        if shot_out is None:
+            print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s : {msg} -> 0 deg")
+            continue
+
         shot_out = gaussian_smooth(shot_out, max(0.6, 0.16 * out_fps))
         shot_out[np.abs(shot_out) < 0.10] = 0.0
         result[idxs] = shot_out
-        print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s : raw={len(anc_idx):3d} clean={len(clean):3d} "
-              f"clusters={len(clusters)} range=({shot_out.min():+.2f},{shot_out.max():+.2f})")
+        print(f"shot {sid:02d} {t0_s:6.2f}-{t1_s:6.2f}s [{used_res}] : {msg}")
 
     # Write CSV
     os.makedirs(os.path.dirname(os.path.abspath(args.out_csv)), exist_ok=True)
