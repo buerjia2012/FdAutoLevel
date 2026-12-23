@@ -15,6 +15,10 @@ struct DetectResult {
     double angleDeg = 0.0;
     double confidence = 0.0;
     bool valid = false;
+    double angleV = 0.0, angleH = 0.0;
+    double confV = 0.0, confH = 0.0;
+    bool validV = false, validH = false;
+    double distV = 0.0, distH = 0.0;
 };
 
 static inline float lumaAt(const float* p) {
@@ -159,13 +163,30 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
     int nBins = (int)std::llround(2.0 * histLimit / binDeg) + 1;
     if (nBins < 3) nBins = 3;
     std::vector<double> histV(nBins, 0.0), histH(nBins, 0.0);
-    // Wide-angle verticals converge toward a vanishing point: lines on the left
-    // and right of frame lean in OPPOSITE directions even when the camera is
-    // level. Their weighted mean recovers true roll, while a histogram peak
-    // randomly picks one side and flips between +5° and -5°.
-    std::vector<double> vAngles, vWeights;
-    double vWeightSum = 0.0;
-    int vCount = 0;
+    // Vertical segments are used to estimate the vertical vanishing point (VP).
+    // In a wide-angle shot, left/right verticals lean in opposite directions due
+    // to perspective; only the VP encodes the real camera roll. Each segment is
+    // stored as a line in centered coordinates: a*u + b*v + c = 0.
+    struct LineSeg {
+        double a = 0.0, b = 0.0, c = 0.0;
+        double dx = 0.0, dy = 0.0;   // unit direction along the segment
+        double mx = 0.0, my = 0.0;   // midpoint relative to frame center
+        double w = 0.0;              // length^2 weight
+        double roll = 0.0;
+    };
+    std::vector<LineSeg> vSegs, hSegs;
+    double vWeightSum = 0.0, hWeightSum = 0.0;
+    const double frameCx = sw * 0.5, frameCy = sh * 0.5;
+    // Favor peripheral/background architecture and suppress central lower-body
+    // edges (jacket folds, zipper, arms, tickets) which otherwise dominate.
+    auto spatialFactor = [&](double mx, double my) {
+        double nx = std::abs(mx) / (sw * 0.5);
+        double ny = my / (sh * 0.5);
+        double rr = std::min(1.0, std::hypot(nx, std::max(0.0, ny)));
+        double f = 0.35 + 0.9 * rr;
+        if (nx < 0.65 && ny > -0.15) f *= 0.35;
+        return f;
+    };
     const double cosCoherent = std::cos(20.0 * kPi / 180.0);
     std::vector<uint8_t> visited(n, 0);
     std::vector<int> q, pts;
@@ -237,71 +258,189 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
                 if (std::abs(roll) <= histLimit) {
                     int b = (int)std::llround((roll + histLimit) / binDeg);
                     if (b >= 0 && b < nBins) histV[b] += weight;
-                    vAngles.push_back(roll);
-                    vWeights.push_back(weight);
-                    vWeightSum += weight;
-                    vCount++;
+                    double rad = ang * kPi / 180.0;
+                    double ux = std::cos(rad), uy = std::sin(rad);
+                    double na = -uy, nb = ux;
+                    double mx = (sx * inv) - frameCx;
+                    double my = (sy * inv) - frameCy;
+                    LineSeg seg;
+                    seg.a = na;
+                    seg.b = nb;
+                    seg.c = -(na * mx + nb * my);
+                    seg.dx = ux;
+                    seg.dy = uy;
+                    seg.mx = mx;
+                    seg.my = my;
+                    // Down-weight central subject edges, favor peripheral architecture.
+                    seg.w = weight * spatialFactor(mx, my);
+                    seg.roll = roll;
+                    vSegs.push_back(seg);
+                    vWeightSum += seg.w;
                 }
             } else if (std::abs(ang) <= maxAngleDeg + 2.0) {
                 if (std::abs(ang) <= histLimit) {
                     int b = (int)std::llround((ang + histLimit) / binDeg);
                     if (b >= 0 && b < nBins) histH[b] += weight;
+                    double rad = ang * kPi / 180.0;
+                    double ux = std::cos(rad), uy = std::sin(rad);
+                    double na = -uy, nb = ux;
+                    double mx = (sx * inv) - frameCx;
+                    double my = (sy * inv) - frameCy;
+                    LineSeg seg;
+                    seg.a = na;
+                    seg.b = nb;
+                    seg.c = -(na * mx + nb * my);
+                    seg.dx = ux;
+                    seg.dy = uy;
+                    seg.mx = mx;
+                    seg.my = my;
+                    seg.w = weight * spatialFactor(mx, my);
+                    seg.roll = ang;
+                    hSegs.push_back(seg);
+                    hWeightSum += seg.w;
                 }
             }
         }
     }
 
-    // Evaluate vertical and horizontal evidence separately. Vertical architecture
-    // lines are the reliable roll reference indoors: horizontal table/sign edges are
-    // strongly skewed by camera pitch, and mixing both lets a slightly longer
-    // horizontal edge flip the detected angle from +5° to -4° frame to frame.
-    auto scanHist = [&](const std::vector<double>& srcHist, std::vector<double>& outSm,
-                        double& bestVal, int& bestIdx) {
-        bestVal = 0.0;
-        bestIdx = 0;
-        for (int b = 0; b < nBins; ++b) {
-            double v = srcHist[b];
-            if (b > 0) v += 0.25 * srcHist[b - 1];
-            if (b + 1 < nBins) v += 0.25 * srcHist[b + 1];
-            outSm[b] = v;
-            if (v > bestVal) {
-                bestVal = v;
-                bestIdx = b;
+    // Estimate vanishing point from a family of line segments (vertical or
+    // horizontal) with robust IRLS fitting. All parallel architectural lines
+    // intersect at the VP; its direction from the frame center encodes roll.
+    auto solveVP = [&](const std::vector<LineSeg>& segs, double totalWeight, bool vertical,
+                       double& outAngle, double& outConf, double& outDist) -> bool {
+        if (segs.size() < 2 || totalWeight < 8000.0) return false;
+        outDist = 0.0;
+        std::vector<double> rw(segs.size());
+        for (size_t i = 0; i < segs.size(); ++i) rw[i] = segs[i].w;
+
+        double tpar = 0.0, wpar = 0.0;
+        bool ok = false;
+        double finalInlier = 0.0;
+        for (int iter = 0; iter < 5; ++iter) {
+            // Normalize homogeneous VP as (t,1,w) for vertical lines or (1,t,w)
+            // for horizontal lines, so the equation is linear in (t,w).
+            double Spp = 0.0, Spq = 0.0, Sqq = 0.0, R1 = 0.0, R2 = 0.0;
+            for (size_t i = 0; i < segs.size(); ++i) {
+                const LineSeg& s = segs[i];
+                const double P = vertical ? s.a : s.b;
+                const double Q = s.c;
+                const double R = -(vertical ? s.b : s.a);
+                const double wi = rw[i];
+                Spp += wi * P * P;
+                Spq += wi * P * Q;
+                Sqq += wi * Q * Q;
+                R1 += wi * P * R;
+                R2 += wi * Q * R;
+            }
+            const double det = Spp * Sqq - Spq * Spq;
+            const double scaleRef = Spp * Sqq + 1e-18;
+            if (det <= 1e-9 * scaleRef) {
+                // Degenerate geometry (all lines effectively parallel):
+                // weighted mean tilt is the best available estimate.
+                double sw = 0.0, sr = 0.0;
+                for (size_t i = 0; i < segs.size(); ++i) {
+                    sw += rw[i];
+                    sr += rw[i] * segs[i].roll;
+                }
+                if (sw <= 1e-9) return false;
+                outAngle = sr / sw;
+                outConf = std::min(1.0, sw / 30000.0);
+                outDist = 100.0;
+                return true;
+            }
+            tpar = (R1 * Sqq - R2 * Spq) / det;
+            wpar = (Spp * R2 - Spq * R1) / det;
+            ok = true;
+
+            // Down-weight segments that do not pass through this VP (clutter,
+            // moving people, non-architectural edges).
+            const double sigma = (iter == 0 ? 4.0 : (iter == 1 ? 2.5 : 1.5)) * kPi / 180.0;
+            finalInlier = 0.0;
+            for (size_t i = 0; i < segs.size(); ++i) {
+                const LineSeg& s = segs[i];
+                double vx, vy;
+                if (vertical) {
+                    vx = tpar - s.mx * wpar;
+                    vy = 1.0 - s.my * wpar;
+                } else {
+                    vx = 1.0 - s.mx * wpar;
+                    vy = tpar - s.my * wpar;
+                }
+                const double cross = s.dx * vy - s.dy * vx;
+                const double dot = s.dx * vx + s.dy * vy;
+                const double resid = std::atan2(std::abs(cross), std::abs(dot));
+                const double r = resid / sigma;
+                const double loss = 1.0 / (1.0 + r * r);
+                rw[i] = s.w * loss * loss;
+                finalInlier += rw[i];
             }
         }
+        if (!ok || finalInlier < 4000.0) return false;
+
+        // Reject vanishing points that fall inside / very near the frame.
+        // A close VP means the camera is looking steeply down/up at a planar
+        // surface (menu, table, wall grid); its line directions describe that
+        // surface's perspective, not camera roll, and following them causes
+        // wild swinging. Real upright architecture has its VP far outside frame.
+        double distNorm = 1000.0;
+        if (std::abs(wpar) > 1e-9) {
+            const double vpx = (vertical ? tpar : 1.0) / wpar;
+            const double vpy = (vertical ? 1.0 : tpar) / wpar;
+            distNorm = std::hypot(vpx, vpy) / std::hypot((double)sw, (double)sh);
+        }
+        if (distNorm < 1.0) return false;
+
+        double ang = (vertical ? -std::atan(tpar) : std::atan(tpar)) * 180.0 / kPi;
+        while (ang > 90.0) ang -= 180.0;
+        while (ang <= -90.0) ang += 180.0;
+        outDist = distNorm;
+        outAngle = ang;
+        outConf = std::min(1.0, finalInlier / 20000.0) * std::min(1.0, distNorm / 3.0);
+        return true;
     };
 
-    // Vertical lines are preferred: their weighted mean cancels the symmetric
-    // perspective convergence of left/right verticals and directly gives roll.
+    double angleV = 0.0, angleH = 0.0, confV = 0.0, confH = 0.0;
+    double distV = 0.0, distH = 0.0;
+    bool validV = solveVP(vSegs, vWeightSum, true, angleV, confV, distV);
+    bool validH = solveVP(hSegs, hWeightSum, false, angleH, confH, distH);
+
     double angle = 0.0;
     double confidence = 0.0;
     bool resolved = false;
-    if (vCount >= 2 && vWeightSum >= 8000.0) {
-        double sum = 0.0;
-        for (size_t i = 0; i < vAngles.size(); ++i) sum += vAngles[i] * vWeights[i];
-        angle = sum / vWeightSum;
-        confidence = std::min(1.0, vWeightSum / 30000.0);
+
+    auto angDiff = [](double a, double b) {
+        double d = std::fmod(std::abs(a - b), 180.0);
+        return d > 90.0 ? 180.0 - d : d;
+    };
+
+    if (validV && validH && angDiff(angleV, angleH) <= 2.5) {
+        // Both architectural families agree: very reliable.
+        angle = (angleV * confV + angleH * confH) / std::max(1e-9, confV + confH);
+        confidence = std::min(1.0, std::max(confV, confH) + 0.3);
+        resolved = true;
+    } else if (validV) {
+        // Vertical architecture is the gravity reference for camera roll.
+        // Horizontal lines alone are NOT trusted: table/menu/sign edges can
+        // have far-away vanishing points too, but they are not level references
+        // and would make tabletop closeups swing wildly.
+        angle = angleV;
+        confidence = confV;
         resolved = true;
     } else {
-        // Fallback to horizontal edge histogram when vertical architecture is absent.
-        std::vector<double> smH(nBins, 0.0);
-        double bestH = 0.0;
-        int idxH = 0;
-        scanHist(histH, smH, bestH, idxH);
-        if (bestH < 6000.0) return res;
-        double sum = 0.0, wsum = 0.0;
-        for (int b = std::max(0, idxH - 3); b <= std::min(nBins - 1, idxH + 3); ++b) {
-            double w = smH[b];
-            if (w < 0.55 * bestH) w = 0.0;
-            double binAngle = -histLimit + b * binDeg;
-            sum += w * binAngle;
-            wsum += w;
-        }
-        angle = wsum > 1e-9 ? sum / wsum : (-histLimit + idxH * binDeg);
-        confidence = std::min(1.0, bestH / 30000.0);
-        resolved = true;
+        // No credible vertical architecture (e.g. top-down menu/food closeup):
+        // report invalid so the plugin holds a steady angle instead of guessing.
+        return res;
     }
     if (!resolved) return res;
+
+    res.angleV = angleV;
+    res.angleH = angleH;
+    res.confV = confV;
+    res.confH = confH;
+    res.validV = validV;
+    res.validH = validH;
+    res.distV = distV;
+    res.distH = distH;
 
     // Soft threshold: suppress tiny residual angle noise.
     angle = std::clamp(angle, -maxAngleDeg, maxAngleDeg);

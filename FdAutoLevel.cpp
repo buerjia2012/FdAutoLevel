@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <new>
 #include <string>
+#include <vector>
 
 #include "ofxImageEffect.h"
 #include "ofxMemory.h"
@@ -67,16 +69,16 @@ static void resetTracker(InstanceData* data) {
     data->rawCache.clear();
 }
 
-// Recompute the smoothed angle for frame `uptoKey` from all cached detections
-// up to that frame. Always starts from the last timeline gap (> 0.6 s), so the
-// result is a pure function of time and already-cached samples.
+// Recompute the angle for frame `uptoKey` deterministically from cached raw
+// detections up to that frame. A rolling median (0.65 s) rejects isolated bad
+// line families, then a low-pass follows genuine tilt smoothly. Because it
+// replays cached samples, Resolve re-rendering or rendering out of order is safe.
 static double computeFilteredAngle(InstanceData* data, long long uptoKey, double smoothing) {
     bool hasAngle = false;
     double filteredAngle = 0.0;
     double prevTime = 0.0;
-    double pendingAngle = 0.0;
-    int pendingCount = 0;
-    double pendingStart = 0.0;
+    std::deque<std::pair<double, double>> win; // (time, raw angle)
+    std::vector<double> vals;
 
     for (auto it = data->rawCache.begin(); it != data->rawCache.end(); ++it) {
         if (it->first > uptoKey) break;
@@ -85,13 +87,13 @@ static double computeFilteredAngle(InstanceData* data, long long uptoKey, double
 
         if (hasAngle && t - prevTime > 0.6) {
             hasAngle = false;
-            pendingCount = 0;
-            pendingStart = 0.0;
+            win.clear();
         }
         if (!hasAngle) {
             if (s.valid) {
                 filteredAngle = s.angle;
                 hasAngle = true;
+                win.push_back({t, s.angle});
             }
             prevTime = t;
             continue;
@@ -99,51 +101,26 @@ static double computeFilteredAngle(InstanceData* data, long long uptoKey, double
 
         const double dt = t - prevTime;
         if (s.valid) {
-            double diff = s.angle - filteredAngle;
-            bool accept = true;
-            bool acceptedPending = false;
+            win.push_back({t, s.angle});
+            while (!win.empty() && t - win.front().first > 0.65) win.pop_front();
 
-            if (smoothing > 0.05 && std::abs(diff) > 2.0) {
-                // Sudden large jump: likely a wrong line family on this frame.
-                // Only follow it after several consecutive frames agree.
-                if (pendingCount > 0 &&
-                    std::abs(s.angle - pendingAngle) < 1.5) {
-                    pendingCount++;
-                    pendingAngle = 0.5 * (pendingAngle + s.angle);
-                } else {
-                    pendingAngle = s.angle;
-                    pendingCount = 1;
-                    pendingStart = t;
-                }
-                if (pendingCount < 3 || (t - pendingStart) < 0.35) {
-                    accept = false;
-                } else {
-                    acceptedPending = true;
-                    pendingCount = 0;
-                    pendingStart = t;
-                    diff = pendingAngle - filteredAngle;
-                }
-            } else {
-                pendingCount = 0;
-            }
+            vals.clear();
+            vals.reserve(win.size());
+            for (const auto& kv : win) vals.push_back(kv.second);
+            std::sort(vals.begin(), vals.end());
+            const size_t n = vals.size();
+            const double med = (n & 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
 
-            if (accept) {
-                if (smoothing <= 0.05) {
-                    filteredAngle = s.angle;
-                } else if (std::abs(diff) > 0.06) {
-                    // Stronger low-pass to suppress per-frame detection noise.
-                    double tau = 0.05 + smoothing * 0.60;
-                    double alpha = 1.0 - std::exp(-dt / tau);
-                    if (acceptedPending) {
-                        alpha = std::max(alpha, 0.30);
-                    } else if (std::abs(diff) > 1.2) {
-                        alpha = std::min(0.55, alpha + std::min(0.25, 0.03 * (std::abs(diff) - 1.2)));
-                    }
-                    double newAngle = filteredAngle + alpha * diff;
-                    double maxStep = dt * 40.0; // slew limit 40 deg/s
-                    newAngle = std::clamp(newAngle, filteredAngle - maxStep, filteredAngle + maxStep);
-                    filteredAngle = newAngle;
-                }
+            double diff = med - filteredAngle;
+            if (smoothing <= 0.05) {
+                filteredAngle = med;
+            } else if (std::abs(diff) > 0.05) {
+                double tau = 0.06 + smoothing * 0.45; // 0.7 -> 0.375 s
+                double alpha = 1.0 - std::exp(-std::max(dt, 0.001) / tau);
+                double newAngle = filteredAngle + alpha * diff;
+                double maxStep = std::max(dt, 0.001) * 25.0; // slew limit 25 deg/s
+                newAngle = std::clamp(newAngle, filteredAngle - maxStep, filteredAngle + maxStep);
+                filteredAngle = newAngle;
             }
         }
         prevTime = t;

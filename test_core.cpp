@@ -22,7 +22,10 @@ int main(int argc, char** argv) {
     if (!in) { std::fprintf(stderr, "short read\n"); return 1; }
 
     fd::DetectResult r = fd::detectHorizon(img.data(), w, h, rowBytes, 10.0);
-    std::printf("valid=%d angle=%.3f conf=%.3f autoScale=%.4f\n", r.valid ? 1 : 0, r.angleDeg, r.confidence,
+    std::printf("valid=%d angle=%.3f conf=%.3f angV=%.2f(v%d,c%.2f,d%.1f) angH=%.2f(h%d,c%.2f,d%.1f) autoScale=%.4f\n",
+                r.valid ? 1 : 0, r.angleDeg, r.confidence,
+                r.angleV, r.validV ? 1 : 0, r.confV, r.distV,
+                r.angleH, r.validH ? 1 : 0, r.confH, r.distH,
                 fd::computeAutoScale(w, h, r.angleDeg));
 
     if (argc >= 5) {
