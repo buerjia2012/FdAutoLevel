@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -14,9 +15,14 @@
 #include "ofxImageEffect.h"
 #include "ofxMemory.h"
 #include "ofxMultiThread.h"
+#include "ofxTimeLine.h"
 #include "FdCore.hpp"
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #define FD_EXPORT extern "C" __declspec(dllexport)
 #else
 #define FD_EXPORT extern "C" __attribute__((visibility("default")))
@@ -28,10 +34,20 @@ static OfxPropertySuiteV1* gPropHost = nullptr;
 static OfxParameterSuiteV1* gParamHost = nullptr;
 static OfxMemorySuiteV1* gMemoryHost = nullptr;
 static OfxMultiThreadSuiteV1* gThreadHost = nullptr;
+static OfxTimeLineSuiteV1* gTimelineHost = nullptr;
 
 struct RawSample {
     double angle = 0.0;
     bool valid = false;
+};
+
+struct CurveData {
+    std::string path;
+    bool attempted = false;
+    bool loaded = false;
+    unsigned long long mtime = 0;
+    std::vector<double> t;
+    std::vector<double> a;
 };
 
 struct InstanceData {
@@ -46,12 +62,19 @@ struct InstanceData {
     OfxParamHandle zoomParam = nullptr;
     OfxParamHandle maxAngleParam = nullptr;
     OfxParamHandle showGuidesParam = nullptr;
+    OfxParamHandle curveFileParam = nullptr;
+    OfxParamHandle curveOffsetParam = nullptr;
+
+    bool haveTimelineBounds = false;
+    double timelineFirst = 0.0;
+    double timelineLast = 0.0;
 
     std::mutex mtx;
     // Raw per-frame detections keyed by time (microseconds). The smoothed angle
     // for any frame is recomputed deterministically from samples up to that time,
     // so Resolve re-rendering a frame or rendering out of order cannot drift/jitter.
     std::map<long long, RawSample> rawCache;
+    CurveData curve;
 };
 
 static InstanceData* getInstanceData(OfxImageEffectHandle effect) {
@@ -142,6 +165,17 @@ static void defineBoolParam(OfxParamSetHandle paramSet, const char* name, const 
     gPropHost->propSetInt(props, kOfxParamPropDefault, 0, defaultValue);
 }
 
+static void defineStringParam(OfxParamSetHandle paramSet, const char* name, const char* label,
+                              const char* defaultValue, const char* hint) {
+    OfxPropertySetHandle props = nullptr;
+    if (gParamHost->paramDefine(paramSet, kOfxParamTypeString, name, &props) != kOfxStatOK) return;
+    setStringProp(props, kOfxPropLabel, 0, label);
+    setStringProp(props, kOfxParamPropHint, 0, hint);
+    setStringProp(props, kOfxParamPropScriptName, 0, name);
+    setStringProp(props, kOfxParamPropDefault, 0, defaultValue);
+    setStringProp(props, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+}
+
 static void defineDoubleParam(OfxParamSetHandle paramSet, const char* name, const char* label,
                               double defaultValue, double minValue, double maxValue,
                               const char* hint) {
@@ -169,6 +203,137 @@ static int getIntParam(OfxParamHandle param, OfxTime time) {
     return value;
 }
 
+static std::string getStringParam(OfxParamHandle param, OfxTime time) {
+    if (!param || !gParamHost) return std::string();
+    char* value = nullptr;
+    if (gParamHost->paramGetValueAtTime(param, time, &value) != kOfxStatOK || !value) {
+        return std::string();
+    }
+    return std::string(value);
+}
+
+static const char* kDefaultCurvePath =
+    "C:\\Users\\20124\\Doubao\\chats\\2026-12-23\\new-chat-3\\费大厨探店_90秒原声版_9x16_angle.csv";
+
+static unsigned long long fileMtimeUtf8(const std::string& path) {
+#ifdef _WIN32
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wn <= 1) return 0;
+    std::wstring wp((size_t)wn, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wp[0], wn);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    ULARGE_INTEGER ul;
+    ul.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    ul.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    return ul.QuadPart;
+#else
+    return 0;
+#endif
+}
+
+static void loadCurveLocked(InstanceData* data, const std::string& path) {
+    CurveData& cv = data->curve;
+    if (cv.attempted && cv.path == path) {
+        unsigned long long mt = fileMtimeUtf8(path);
+        if (cv.mtime == mt) return;
+    }
+    cv = CurveData();
+    cv.path = path;
+    cv.attempted = true;
+    if (path.empty()) return;
+
+    cv.mtime = fileMtimeUtf8(path);
+    std::string content;
+#ifdef _WIN32
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wn <= 1) return;
+    std::wstring wp((size_t)wn, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wp[0], wn);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, wp.c_str(), L"rb") != 0 || !fp) return;
+#else
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return;
+#endif
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz > 0 && sz < 50 * 1024 * 1024) {
+        content.resize((size_t)sz);
+        size_t got = std::fread(&content[0], 1, (size_t)sz, fp);
+        content.resize(got);
+    }
+    std::fclose(fp);
+    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF &&
+        (unsigned char)content[1] == 0xBB && (unsigned char)content[2] == 0xBF) {
+        content.erase(0, 3);
+    }
+
+    size_t pos = 0;
+    double lastT = -1e300;
+    while (pos < content.size()) {
+        size_t eol = content.find('\n', pos);
+        if (eol == std::string::npos) eol = content.size();
+        std::string line = content.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        double t = 0.0, a = 0.0;
+        if (std::sscanf(line.c_str(), "%lf , %lf", &t, &a) == 2 && std::isfinite(t) && std::isfinite(a)) {
+            if (t > lastT) {
+                cv.t.push_back(t);
+                cv.a.push_back(a);
+                lastT = t;
+            }
+        }
+    }
+    cv.loaded = !cv.t.empty();
+}
+
+static double sampleCurveLocked(const InstanceData* data, double t, bool* ok) {
+    const CurveData& cv = data->curve;
+    if (!cv.loaded || cv.t.empty()) {
+        *ok = false;
+        return 0.0;
+    }
+    *ok = true;
+    if (t <= cv.t.front()) {
+        if (t < cv.t.front() - 0.5) return 0.0;
+        return cv.a.front();
+    }
+    if (t >= cv.t.back()) {
+        return cv.a.back();
+    }
+    auto it = std::upper_bound(cv.t.begin(), cv.t.end(), t);
+    size_t j = (size_t)(it - cv.t.begin());
+    size_t i = j - 1;
+    double dt = cv.t[j] - cv.t[i];
+    double u = dt > 1e-9 ? (t - cv.t[i]) / dt : 0.0;
+    u = std::clamp(u, 0.0, 1.0);
+    return cv.a[i] + u * (cv.a[j] - cv.a[i]);
+}
+
+static double mapCurveTime(const InstanceData* data, double time, double offset) {
+    if (data->haveTimelineBounds) {
+        double cand = time - data->timelineFirst + offset;
+        double dur = data->curve.loaded && !data->curve.t.empty() ? data->curve.t.back() : 1e9;
+        if (cand >= -1.0 && cand <= dur + 5.0) return cand;
+    }
+    double base = time + offset;
+    if (data->curve.loaded && !data->curve.t.empty()) {
+        double dur = data->curve.t.back();
+        // DaVinci Resolve commonly starts timelines at 01:00:00:00; when the
+        // host time is offset by whole hours, map it back to clip-local time.
+        if (base > dur + 2.0 && base < 20000.0) {
+            double wholeHours = std::floor(base / 3600.0) * 3600.0;
+            double cand = base - wholeHours;
+            if (cand >= -1.0 && cand <= dur + 2.0) return cand;
+        }
+    }
+    return base;
+}
+
 static OfxStatus onLoad() {
     return kOfxStatOK;
 }
@@ -185,6 +350,7 @@ static OfxStatus describe(OfxImageEffectHandle effect) {
     gParamHost = (OfxParameterSuiteV1*)gHost->fetchSuite(gHost->host, kOfxParameterSuite, 1);
     gMemoryHost = (OfxMemorySuiteV1*)gHost->fetchSuite(gHost->host, kOfxMemorySuite, 1);
     gThreadHost = (OfxMultiThreadSuiteV1*)gHost->fetchSuite(gHost->host, kOfxMultiThreadSuite, 1);
+    gTimelineHost = (OfxTimeLineSuiteV1*)gHost->fetchSuite(gHost->host, kOfxTimeLineSuite, 1);
     if (!gEffectHost || !gPropHost || !gParamHost) return kOfxStatErrUnknown;
 
     OfxPropertySetHandle effectProps = nullptr;
@@ -243,13 +409,18 @@ static OfxStatus describeInContext(OfxImageEffectHandle effect, OfxPropertySetHa
                       "自动检测时考虑的最大倾斜角度。");
     defineBoolParam(paramSet, "showGuides", "显示参考线", 0,
                     "叠加两条水平参考线，方便确认画面是否水平。");
+    defineStringParam(paramSet, "curveFile", "角度曲线 CSV 文件", kDefaultCurvePath,
+                      "第一遍分析生成的时间-角度曲线（time_sec,angle_deg）。留空则使用内置逐帧检测。");
+    defineDoubleParam(paramSet, "curveOffset", "曲线时间偏移 (秒)", 0.0, -36000.0, 36000.0,
+                      "曲线时间偏移。留 0 时自动适配 Resolve 时间线起点（如 01:00:00:00）。");
 
     gParamHost->paramDefine(paramSet, kOfxParamTypePage, "MainPage", &props);
     if (props) {
         setStringProp(props, kOfxPropLabel, 0, "Fd 自动调平");
         const char* children[] = {"autoLevel", "fineTune", "strength", "smoothing",
-                                  "autoZoom", "zoom", "maxAngle", "showGuides"};
-        for (int i = 0; i < 8; ++i) {
+                                  "autoZoom", "zoom", "maxAngle", "showGuides",
+                                  "curveFile", "curveOffset"};
+        for (int i = 0; i < 10; ++i) {
             setStringProp(props, kOfxParamPropPageChild, i, children[i]);
         }
     }
@@ -278,6 +449,17 @@ static OfxStatus createInstance(OfxImageEffectHandle effect) {
     gParamHost->paramGetHandle(paramSet, "zoom", &data->zoomParam, nullptr);
     gParamHost->paramGetHandle(paramSet, "maxAngle", &data->maxAngleParam, nullptr);
     gParamHost->paramGetHandle(paramSet, "showGuides", &data->showGuidesParam, nullptr);
+    gParamHost->paramGetHandle(paramSet, "curveFile", &data->curveFileParam, nullptr);
+    gParamHost->paramGetHandle(paramSet, "curveOffset", &data->curveOffsetParam, nullptr);
+
+    if (gTimelineHost) {
+        double first = 0.0, last = 0.0;
+        if (gTimelineHost->getTimeBounds(effect, &first, &last) == kOfxStatOK && std::isfinite(first) && std::isfinite(last)) {
+            data->timelineFirst = first;
+            data->timelineLast = last;
+            data->haveTimelineBounds = true;
+        }
+    }
 
     gPropHost->propSetPointer(effectProps, kOfxPropInstanceData, 0, (void*)data);
     return kOfxStatOK;
@@ -349,6 +531,10 @@ static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHand
                     std::strcmp(changed, "maxAngle") == 0 ||
                     std::strcmp(changed, "smoothing") == 0)) {
         resetTracker(data);
+    }
+    if (changed && std::strcmp(changed, "curveFile") == 0) {
+        std::lock_guard<std::mutex> lock(data->mtx);
+        data->curve = CurveData();
     }
     return kOfxStatOK;
 }
@@ -422,22 +608,40 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
 
         double autoAngle = 0.0;
         if (autoLevel) {
-            const long long key = (long long)std::llround(time * 1000000.0);
-            bool needDetect = false;
-            {
+            std::string curvePath = getStringParam(data->curveFileParam, time);
+            double curveOffset = getDoubleParam(data->curveOffsetParam, time);
+            bool curveUsed = false;
+            if (!curvePath.empty()) {
                 std::lock_guard<std::mutex> lock(data->mtx);
-                needDetect = data->rawCache.find(key) == data->rawCache.end();
+                loadCurveLocked(data, curvePath);
+                if (data->curve.loaded) {
+                    double localT = mapCurveTime(data, time, curveOffset);
+                    bool ok = false;
+                    double a = sampleCurveLocked(data, localT, &ok);
+                    if (ok) {
+                        autoAngle = a;
+                        curveUsed = true;
+                    }
+                }
             }
-            if (needDetect) {
-                // Raw detection depends only on this frame's pixels, so it is
-                // cached by frame time. Duplicate renders reuse it directly.
-                fd::DetectResult det = fd::detectHorizon(src, srcW, srcH, srcRowBytes, maxAngle);
-                std::lock_guard<std::mutex> lock(data->mtx);
-                data->rawCache.emplace(key, RawSample{det.angleDeg, det.valid});
-            }
-            {
-                std::lock_guard<std::mutex> lock(data->mtx);
-                autoAngle = computeFilteredAngle(data, key, smoothing);
+            if (!curveUsed) {
+                const long long key = (long long)std::llround(time * 1000000.0);
+                bool needDetect = false;
+                {
+                    std::lock_guard<std::mutex> lock(data->mtx);
+                    needDetect = data->rawCache.find(key) == data->rawCache.end();
+                }
+                if (needDetect) {
+                    // Raw detection depends only on this frame's pixels, so it is
+                    // cached by frame time. Duplicate renders reuse it directly.
+                    fd::DetectResult det = fd::detectHorizon(src, srcW, srcH, srcRowBytes, maxAngle);
+                    std::lock_guard<std::mutex> lock(data->mtx);
+                    data->rawCache.emplace(key, RawSample{det.angleDeg, det.valid});
+                }
+                {
+                    std::lock_guard<std::mutex> lock(data->mtx);
+                    autoAngle = computeFilteredAngle(data, key, smoothing);
+                }
             }
         }
 
