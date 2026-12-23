@@ -345,17 +345,18 @@ static double sampleCurveLocked(const InstanceData* data, double t, bool* ok) {
     return cv.a[i] + u * (cv.a[j] - cv.a[i]);
 }
 
-static double mapCurveTime(const InstanceData* data, double time, double offset) {
+static double mapCurveTime(const InstanceData* data, double timeFrames, double offset, double fps) {
+    if (fps < 1.0 || fps > 240.0) fps = 24.0;
+    const double timeSec = timeFrames / fps;
     if (data->haveTimelineBounds) {
-        double cand = time - data->timelineFirst + offset;
+        double cand = (timeFrames - data->timelineFirst) / fps + offset;
         double dur = data->curve.loaded && !data->curve.t.empty() ? data->curve.t.back() : 1e9;
         if (cand >= -1.0 && cand <= dur + 5.0) return cand;
     }
-    double base = time + offset;
+    double base = timeSec + offset;
     if (data->curve.loaded && !data->curve.t.empty()) {
         double dur = data->curve.t.back();
-        // DaVinci Resolve commonly starts timelines at 01:00:00:00; when the
-        // host time is offset by whole hours, map it back to clip-local time.
+        // Fallback for hosts that report timeline time in seconds already.
         if (base > dur + 2.0 && base < 20000.0) {
             double wholeHours = std::floor(base / 3600.0) * 3600.0;
             double cand = base - wholeHours;
@@ -363,6 +364,30 @@ static double mapCurveTime(const InstanceData* data, double time, double offset)
         }
     }
     return base;
+}
+
+static double getHostFrameRate(OfxImageEffectHandle effect, InstanceData* data,
+                               OfxPropertySetHandle srcImg) {
+    double fps = 0.0;
+    if (srcImg && gPropHost &&
+        gPropHost->propGetDouble(srcImg, kOfxImageEffectPropFrameRate, 0, &fps) == kOfxStatOK &&
+        fps > 1.0 && fps < 240.0) {
+        return fps;
+    }
+    OfxPropertySetHandle props = nullptr;
+    if (data && data->sourceClip && gEffectHost &&
+        gEffectHost->clipGetPropertySet(data->sourceClip, &props) == kOfxStatOK && props &&
+        gPropHost->propGetDouble(props, kOfxImageEffectPropFrameRate, 0, &fps) == kOfxStatOK &&
+        fps > 1.0 && fps < 240.0) {
+        return fps;
+    }
+    if (effect && gEffectHost &&
+        gEffectHost->getPropertySet(effect, &props) == kOfxStatOK && props &&
+        gPropHost->propGetDouble(props, kOfxImageEffectPropFrameRate, 0, &fps) == kOfxStatOK &&
+        fps > 1.0 && fps < 240.0) {
+        return fps;
+    }
+    return 24.0;
 }
 
 static OfxStatus onLoad() {
@@ -495,7 +520,7 @@ static OfxStatus createInstance(OfxImageEffectHandle effect) {
     gPropHost->propSetPointer(effectProps, kOfxPropInstanceData, 0, (void*)data);
     {
         char buf[300];
-        std::snprintf(buf, sizeof(buf), "v2 createInstance bounds=%d first=%.2f last=%.2f",
+        std::snprintf(buf, sizeof(buf), "v3 createInstance bounds=%d first=%.2f last=%.2f",
                       data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast);
         debugLog(buf);
     }
@@ -643,9 +668,11 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
         double maxAngle = std::clamp(getDoubleParam(data->maxAngleParam, time), 3.0, 20.0);
         int showGuides = getIntParam(data->showGuidesParam, time);
 
+        double hostFps = getHostFrameRate(effect, data, srcImg);
+        if (hostFps < 1.0 || hostFps > 240.0) hostFps = 24.0;
+        double timeSec = time / hostFps;
         double autoAngle = 0.0;
         double curveLocalT = 0.0;
-        bool curveSampled = false;
         bool curveUsed = false;
         std::string rawCurvePath;
         std::string curveSource = "detector";
@@ -664,19 +691,18 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
                     loadEmbeddedCurveLocked(data);
                 }
                 if (data->curve.loaded) {
-                    curveLocalT = mapCurveTime(data, time, curveOffset);
+                    curveLocalT = mapCurveTime(data, time, curveOffset, hostFps);
                     bool ok = false;
                     double a = sampleCurveLocked(data, curveLocalT, &ok);
                     if (ok) {
                         autoAngle = a;
                         curveUsed = true;
-                        curveSampled = true;
                         curveSource = data->curve.path;
                     }
                 }
             }
             if (!curveUsed) {
-                const long long key = (long long)std::llround(time * 1000000.0);
+                const long long key = (long long)std::llround(timeSec * 1000000.0);
                 bool needDetect = false;
                 {
                     std::lock_guard<std::mutex> lock(data->mtx);
@@ -703,8 +729,8 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
             if (rc < 80 || (rc % 500) == 0) {
                 char buf[700];
                 std::snprintf(buf, sizeof(buf),
-                    "v2 render#%d t=%.3f bounds=%d first=%.2f last=%.2f raw=[%s] usedCurve=%d src=[%s] curveT=%.3f auto=%.3f final=%.3f",
-                    rc, time, data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast,
+                    "v3 render#%d t=%.3f fps=%.2f sec=%.3f bounds=%d first=%.2f last=%.2f raw=[%s] usedCurve=%d src=[%s] curveT=%.3f auto=%.3f final=%.3f",
+                    rc, time, hostFps, timeSec, data->haveTimelineBounds ? 1 : 0, data->timelineFirst, data->timelineLast,
                     rawCurvePath.c_str(), curveUsed ? 1 : 0, curveSource.c_str(),
                     curveLocalT, autoAngle, finalAngle);
                 debugLog(buf);
@@ -774,7 +800,7 @@ static OfxPlugin fdAutoLevelPlugin = {
     kOfxImageEffectPluginApi,
     1,
     "com.buerjia.FdAutoLevel",
-    2,
+    3,
     0,
     setHost,
     pluginMain
