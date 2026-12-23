@@ -159,6 +159,13 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
     int nBins = (int)std::llround(2.0 * histLimit / binDeg) + 1;
     if (nBins < 3) nBins = 3;
     std::vector<double> histV(nBins, 0.0), histH(nBins, 0.0);
+    // Wide-angle verticals converge toward a vanishing point: lines on the left
+    // and right of frame lean in OPPOSITE directions even when the camera is
+    // level. Their weighted mean recovers true roll, while a histogram peak
+    // randomly picks one side and flips between +5° and -5°.
+    std::vector<double> vAngles, vWeights;
+    double vWeightSum = 0.0;
+    int vCount = 0;
     const double cosCoherent = std::cos(20.0 * kPi / 180.0);
     std::vector<uint8_t> visited(n, 0);
     std::vector<int> q, pts;
@@ -230,6 +237,10 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
                 if (std::abs(roll) <= histLimit) {
                     int b = (int)std::llround((roll + histLimit) / binDeg);
                     if (b >= 0 && b < nBins) histV[b] += weight;
+                    vAngles.push_back(roll);
+                    vWeights.push_back(weight);
+                    vWeightSum += weight;
+                    vCount++;
                 }
             } else if (std::abs(ang) <= maxAngleDeg + 2.0) {
                 if (std::abs(ang) <= histLimit) {
@@ -240,40 +251,64 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
         }
     }
 
-    // Combine horizontal and vertical line evidence; verticals are weighted slightly
-    // higher because pitched-up/down shots skew horizontal lines by perspective.
-    std::vector<double> hist(nBins, 0.0), sm(nBins, 0.0);
-    for (int b = 0; b < nBins; ++b) hist[b] = histV[b] * 1.2 + histH[b];
-
-    double bestVal = 0.0;
-    int bestIdx = 0;
-    for (int b = 0; b < nBins; ++b) {
-        double v = hist[b];
-        if (b > 0) v += 0.25 * hist[b - 1];
-        if (b + 1 < nBins) v += 0.25 * hist[b + 1];
-        sm[b] = v;
-        if (v > bestVal) {
-            bestVal = v;
-            bestIdx = b;
+    // Evaluate vertical and horizontal evidence separately. Vertical architecture
+    // lines are the reliable roll reference indoors: horizontal table/sign edges are
+    // strongly skewed by camera pitch, and mixing both lets a slightly longer
+    // horizontal edge flip the detected angle from +5° to -4° frame to frame.
+    auto scanHist = [&](const std::vector<double>& srcHist, std::vector<double>& outSm,
+                        double& bestVal, int& bestIdx) {
+        bestVal = 0.0;
+        bestIdx = 0;
+        for (int b = 0; b < nBins; ++b) {
+            double v = srcHist[b];
+            if (b > 0) v += 0.25 * srcHist[b - 1];
+            if (b + 1 < nBins) v += 0.25 * srcHist[b + 1];
+            outSm[b] = v;
+            if (v > bestVal) {
+                bestVal = v;
+                bestIdx = b;
+            }
         }
-    }
-    if (bestVal < 6000.0) return res; // not enough long straight lines
+    };
 
-    double sum = 0.0, wsum = 0.0;
-    for (int b = std::max(0, bestIdx - 3); b <= std::min(nBins - 1, bestIdx + 3); ++b) {
-        double w = sm[b];
-        if (w < 0.55 * bestVal) w = 0.0;
-        double binAngle = -histLimit + b * binDeg;
-        sum += w * binAngle;
-        wsum += w;
+    // Vertical lines are preferred: their weighted mean cancels the symmetric
+    // perspective convergence of left/right verticals and directly gives roll.
+    double angle = 0.0;
+    double confidence = 0.0;
+    bool resolved = false;
+    if (vCount >= 2 && vWeightSum >= 8000.0) {
+        double sum = 0.0;
+        for (size_t i = 0; i < vAngles.size(); ++i) sum += vAngles[i] * vWeights[i];
+        angle = sum / vWeightSum;
+        confidence = std::min(1.0, vWeightSum / 30000.0);
+        resolved = true;
+    } else {
+        // Fallback to horizontal edge histogram when vertical architecture is absent.
+        std::vector<double> smH(nBins, 0.0);
+        double bestH = 0.0;
+        int idxH = 0;
+        scanHist(histH, smH, bestH, idxH);
+        if (bestH < 6000.0) return res;
+        double sum = 0.0, wsum = 0.0;
+        for (int b = std::max(0, idxH - 3); b <= std::min(nBins - 1, idxH + 3); ++b) {
+            double w = smH[b];
+            if (w < 0.55 * bestH) w = 0.0;
+            double binAngle = -histLimit + b * binDeg;
+            sum += w * binAngle;
+            wsum += w;
+        }
+        angle = wsum > 1e-9 ? sum / wsum : (-histLimit + idxH * binDeg);
+        confidence = std::min(1.0, bestH / 30000.0);
+        resolved = true;
     }
-    double angle = wsum > 1e-9 ? sum / wsum : (-histLimit + bestIdx * binDeg);
+    if (!resolved) return res;
+
     // Soft threshold: suppress tiny residual angle noise.
     angle = std::clamp(angle, -maxAngleDeg, maxAngleDeg);
     if (std::abs(angle) < 0.08) angle = 0.0;
 
     res.angleDeg = angle;
-    res.confidence = std::min(1.0, bestVal / 30000.0);
+    res.confidence = confidence;
     res.valid = true;
     return res;
 }

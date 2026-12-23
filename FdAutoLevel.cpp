@@ -27,6 +27,11 @@ static OfxParameterSuiteV1* gParamHost = nullptr;
 static OfxMemorySuiteV1* gMemoryHost = nullptr;
 static OfxMultiThreadSuiteV1* gThreadHost = nullptr;
 
+struct RawSample {
+    double angle = 0.0;
+    bool valid = false;
+};
+
 struct InstanceData {
     OfxImageClipHandle sourceClip = nullptr;
     OfxImageClipHandle outputClip = nullptr;
@@ -41,14 +46,10 @@ struct InstanceData {
     OfxParamHandle showGuidesParam = nullptr;
 
     std::mutex mtx;
-    // Dynamic roll tracker: follows real camera tilt over time while low-pass
-    // filtering frame-to-frame detection noise so the picture does not shiver.
-    bool hasAngle = false;
-    double filteredAngle = 0.0;
-    double lastTime = 0.0;
-    double pendingAngle = 0.0;
-    int pendingCount = 0;
-    double pendingStart = 0.0;
+    // Raw per-frame detections keyed by time (microseconds). The smoothed angle
+    // for any frame is recomputed deterministically from samples up to that time,
+    // so Resolve re-rendering a frame or rendering out of order cannot drift/jitter.
+    std::map<long long, RawSample> rawCache;
 };
 
 static InstanceData* getInstanceData(OfxImageEffectHandle effect) {
@@ -63,12 +64,91 @@ static InstanceData* getInstanceData(OfxImageEffectHandle effect) {
 static void resetTracker(InstanceData* data) {
     if (!data) return;
     std::lock_guard<std::mutex> lock(data->mtx);
-    data->hasAngle = false;
-    data->filteredAngle = 0.0;
-    data->lastTime = 0.0;
-    data->pendingAngle = 0.0;
-    data->pendingCount = 0;
-    data->pendingStart = 0.0;
+    data->rawCache.clear();
+}
+
+// Recompute the smoothed angle for frame `uptoKey` from all cached detections
+// up to that frame. Always starts from the last timeline gap (> 0.6 s), so the
+// result is a pure function of time and already-cached samples.
+static double computeFilteredAngle(InstanceData* data, long long uptoKey, double smoothing) {
+    bool hasAngle = false;
+    double filteredAngle = 0.0;
+    double prevTime = 0.0;
+    double pendingAngle = 0.0;
+    int pendingCount = 0;
+    double pendingStart = 0.0;
+
+    for (auto it = data->rawCache.begin(); it != data->rawCache.end(); ++it) {
+        if (it->first > uptoKey) break;
+        const double t = it->first / 1000000.0;
+        const RawSample& s = it->second;
+
+        if (hasAngle && t - prevTime > 0.6) {
+            hasAngle = false;
+            pendingCount = 0;
+            pendingStart = 0.0;
+        }
+        if (!hasAngle) {
+            if (s.valid) {
+                filteredAngle = s.angle;
+                hasAngle = true;
+            }
+            prevTime = t;
+            continue;
+        }
+
+        const double dt = t - prevTime;
+        if (s.valid) {
+            double diff = s.angle - filteredAngle;
+            bool accept = true;
+            bool acceptedPending = false;
+
+            if (smoothing > 0.05 && std::abs(diff) > 2.0) {
+                // Sudden large jump: likely a wrong line family on this frame.
+                // Only follow it after several consecutive frames agree.
+                if (pendingCount > 0 &&
+                    std::abs(s.angle - pendingAngle) < 1.5) {
+                    pendingCount++;
+                    pendingAngle = 0.5 * (pendingAngle + s.angle);
+                } else {
+                    pendingAngle = s.angle;
+                    pendingCount = 1;
+                    pendingStart = t;
+                }
+                if (pendingCount < 3 || (t - pendingStart) < 0.35) {
+                    accept = false;
+                } else {
+                    acceptedPending = true;
+                    pendingCount = 0;
+                    pendingStart = t;
+                    diff = pendingAngle - filteredAngle;
+                }
+            } else {
+                pendingCount = 0;
+            }
+
+            if (accept) {
+                if (smoothing <= 0.05) {
+                    filteredAngle = s.angle;
+                } else if (std::abs(diff) > 0.06) {
+                    // Stronger low-pass to suppress per-frame detection noise.
+                    double tau = 0.05 + smoothing * 0.60;
+                    double alpha = 1.0 - std::exp(-dt / tau);
+                    if (acceptedPending) {
+                        alpha = std::max(alpha, 0.30);
+                    } else if (std::abs(diff) > 1.2) {
+                        alpha = std::min(0.55, alpha + std::min(0.25, 0.03 * (std::abs(diff) - 1.2)));
+                    }
+                    double newAngle = filteredAngle + alpha * diff;
+                    double maxStep = dt * 40.0; // slew limit 40 deg/s
+                    newAngle = std::clamp(newAngle, filteredAngle - maxStep, filteredAngle + maxStep);
+                    filteredAngle = newAngle;
+                }
+            }
+        }
+        prevTime = t;
+    }
+    return hasAngle ? filteredAngle : 0.0;
 }
 
 static void setStringProp(OfxPropertySetHandle props, const char* name, int index, const char* value) {
@@ -365,77 +445,23 @@ static OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs
 
         double autoAngle = 0.0;
         if (autoLevel) {
-            fd::DetectResult det = fd::detectHorizon(src, srcW, srcH, srcRowBytes, maxAngle);
-            std::lock_guard<std::mutex> lock(data->mtx);
-
-            if (!data->hasAngle) {
-                if (det.valid) {
-                    data->filteredAngle = det.angleDeg;
-                    data->hasAngle = true;
-                    data->lastTime = time;
-                }
-            } else {
-                double dt = time - data->lastTime;
-                if (dt < -0.0001 || dt > 0.6) {
-                    // Timeline seek or large gap: restart tracking from this frame.
-                    if (det.valid) data->filteredAngle = det.angleDeg;
-                    data->lastTime = time;
-                } else {
-                    dt = std::clamp(dt, 1.0 / 120.0, 0.2);
-                    if (det.valid) {
-                        double diff = det.angleDeg - data->filteredAngle;
-                        bool accept = true;
-                        bool acceptedPending = false;
-
-                        if (smoothing > 0.05 && std::abs(diff) > 2.0) {
-                            // Sudden large jump: likely a wrong line family on this frame.
-                            // Only follow it after several consecutive frames agree.
-                            if (data->pendingCount > 0 &&
-                                std::abs(det.angleDeg - data->pendingAngle) < 1.5) {
-                                data->pendingCount++;
-                                data->pendingAngle = 0.5 * (data->pendingAngle + det.angleDeg);
-                            } else {
-                                data->pendingAngle = det.angleDeg;
-                                data->pendingCount = 1;
-                                data->pendingStart = time;
-                            }
-                            if (data->pendingCount < 3 || (time - data->pendingStart) < 0.35) {
-                                accept = false;
-                            } else {
-                                acceptedPending = true;
-                                data->pendingCount = 0;
-                                data->pendingStart = time;
-                                diff = data->pendingAngle - data->filteredAngle;
-                            }
-                        } else {
-                            data->pendingCount = 0;
-                        }
-
-                        if (accept) {
-                            if (smoothing <= 0.05) {
-                                data->filteredAngle = det.angleDeg;
-                            } else if (std::abs(diff) > 0.06) {
-                                // Smoothing controls time constant: larger = steadier, slightly slower.
-                                double tau = 0.03 + smoothing * 0.35;
-                                double alpha = 1.0 - std::exp(-dt / tau);
-                                if (acceptedPending) {
-                                    alpha = std::max(alpha, 0.35);
-                                } else if (std::abs(diff) > 1.2) {
-                                    // Real camera tilt moved: follow faster, still bounded.
-                                    alpha = std::min(0.60, alpha + std::min(0.30, 0.04 * (std::abs(diff) - 1.2)));
-                                }
-                                double newAngle = data->filteredAngle + alpha * diff;
-                                double maxStep = dt * 50.0; // slew limit 50 deg/s
-                                newAngle = std::clamp(newAngle, data->filteredAngle - maxStep,
-                                                      data->filteredAngle + maxStep);
-                                data->filteredAngle = newAngle;
-                            }
-                        }
-                    }
-                    data->lastTime = time;
-                }
+            const long long key = (long long)std::llround(time * 1000000.0);
+            bool needDetect = false;
+            {
+                std::lock_guard<std::mutex> lock(data->mtx);
+                needDetect = data->rawCache.find(key) == data->rawCache.end();
             }
-            autoAngle = data->hasAngle ? data->filteredAngle : 0.0;
+            if (needDetect) {
+                // Raw detection depends only on this frame's pixels, so it is
+                // cached by frame time. Duplicate renders reuse it directly.
+                fd::DetectResult det = fd::detectHorizon(src, srcW, srcH, srcRowBytes, maxAngle);
+                std::lock_guard<std::mutex> lock(data->mtx);
+                data->rawCache.emplace(key, RawSample{det.angleDeg, det.valid});
+            }
+            {
+                std::lock_guard<std::mutex> lock(data->mtx);
+                autoAngle = computeFilteredAngle(data, key, smoothing);
+            }
         }
 
         double finalAngle = std::clamp(autoAngle * strength + fineTune, -35.0, 35.0);
