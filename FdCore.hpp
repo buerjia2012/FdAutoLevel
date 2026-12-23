@@ -21,23 +21,21 @@ static inline float lumaAt(const float* p) {
     return 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
 }
 
-// Detect the dominant near-horizontal line orientation of an RGBA float image.
-// Positive angle means the line goes down towards the right in image coordinates.
+// Detect camera roll from long straight line segments (Canny-like edge chains).
+// Straight architectural/text lines are measured individually instead of voting every
+// noisy edge pixel, so moving people and clutter no longer pull the angle around.
 static inline DetectResult detectHorizon(const float* data, int w, int h, int rowBytes,
                                          double maxAngleDeg) {
     DetectResult res;
-    if (!data || w < 16 || h < 16) return res;
-    if (maxAngleDeg < 1.0) maxAngleDeg = 1.0;
-    if (maxAngleDeg > 30.0) maxAngleDeg = 30.0;
+    if (!data || w < 32 || h < 32) return res;
+    maxAngleDeg = std::clamp(maxAngleDeg, 1.0, 30.0);
 
-    // Downsample so the longest side is around 384 px.
-    int step = std::max(1, (int)std::floor(std::max(w, h) / 384.0));
+    // Downsample so the longest side is around 960 px (enough for long line detail).
+    int step = std::max(1, (int)std::floor(std::max(w, h) / 960.0));
     int sw = (w + step - 1) / step;
     int sh = (h + step - 1) / step;
-    if (sw < 12 || sh < 12) return res;
+    if (sw < 24 || sh < 24) return res;
 
-    // Area-average downsample so tilted lines stay anti-aliased (point sampling causes
-    // stair-step aliasing that biases edge orientation toward 0/90 degrees).
     std::vector<float> gray((size_t)sw * sh, 0.0f);
     for (int y = 0; y < sh; ++y) {
         int sy0 = y * step;
@@ -63,7 +61,7 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
         }
     }
 
-    // Small 3x3 blur to suppress noise, with clamped borders.
+    // Small 3x3 binomial blur.
     std::vector<float> blur((size_t)sw * sh, 0.0f);
     for (int y = 0; y < sh; ++y) {
         int y0 = std::max(0, y - 1), y1 = y, y2 = std::min(sh - 1, y + 1);
@@ -77,14 +75,11 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
         }
     }
 
-    size_t n = (size_t)sw * sh;
-    std::vector<float> mag(n, 0.0f);
-    std::vector<float> tangent(n, 0.0f);
-    double sumMag = 0.0;
-    int cnt = 0;
-
-    for (int y = 2; y < sh - 2; ++y) {
-        for (int x = 2; x < sw - 2; ++x) {
+    const size_t n = (size_t)sw * sh;
+    std::vector<float> mag(n, 0.0f), tangX(n, 0.0f), tangY(n, 0.0f);
+    std::vector<float> gradX(n, 0.0f), gradY(n, 0.0f);
+    for (int y = 1; y < sh - 1; ++y) {
+        for (int x = 1; x < sw - 1; ++x) {
             size_t i = (size_t)y * sw + x;
             float gx = (blur[i - sw + 1] + 2.0f * blur[i + 1] + blur[i + sw + 1]) -
                        (blur[i - sw - 1] + 2.0f * blur[i - 1] + blur[i + sw - 1]);
@@ -94,128 +89,193 @@ static inline DetectResult detectHorizon(const float* data, int w, int h, int ro
             gy *= 0.125f;
             float m = std::sqrt(gx * gx + gy * gy);
             mag[i] = m;
-            sumMag += m;
-            ++cnt;
-
-            // Edge tangent = gradient rotated by 90 degrees.
-            float tx = -gy;
-            float ty = gx;
-            float ang = std::atan2(ty, tx); // [-pi, pi]
-            if (ang > (float)(kPi * 0.5)) ang -= (float)kPi;
-            if (ang <= (float)(-kPi * 0.5)) ang += (float)kPi;
-            tangent[i] = ang;
+            gradX[i] = gx;
+            gradY[i] = gy;
+            if (m > 1e-8f) {
+                tangX[i] = -gy / m;
+                tangY[i] = gx / m;
+            }
         }
     }
 
-    double meanMag = cnt > 0 ? sumMag / cnt : 0.0;
-    float thr = std::max(0.018f, (float)(meanMag * 1.10));
-
-    // Orientation histogram around horizontal and vertical axes.
-    // Vertical lines are weighted higher: with a tilted-up/down phone, horizontals
-    // suffer perspective convergence while verticals still indicate camera roll.
-    const double binDeg = 0.25;
-    int nBins = (int)std::llround(2.0 * maxAngleDeg / binDeg) + 1;
-    if (nBins < 3) nBins = 3;
-    std::vector<double> histH(nBins, 0.0), histV(nBins, 0.0);
-    std::vector<double> binAngles(nBins, 0.0);
-    for (int b = 0; b < nBins; ++b) binAngles[b] = -maxAngleDeg + b * binDeg;
-
-    double totalH = 0.0, totalV = 0.0;
+    // Non-maximum suppression + hysteresis (Canny-like) to get 1-px straight edges.
+    std::vector<float> nms(n, 0.0f);
     for (int y = 2; y < sh - 2; ++y) {
         for (int x = 2; x < sw - 2; ++x) {
             size_t i = (size_t)y * sw + x;
             float m = mag[i];
-            if (m < thr) continue;
+            if (m <= 0.0f) continue;
+            float gx = gradX[i];
+            float gy = gradY[i];
+            int dx = 0, dy = 0;
+            if (std::abs(gx) > std::abs(gy) * 2.41421356f) {
+                dx = 1;
+            } else if (std::abs(gy) > std::abs(gx) * 2.41421356f) {
+                dy = 1;
+            } else if ((gx > 0) == (gy > 0)) {
+                dx = 1; dy = 1;
+            } else {
+                dx = 1; dy = -1;
+            }
+            float m1 = mag[(size_t)(y + dy) * sw + (x + dx)];
+            float m2 = mag[(size_t)(y - dy) * sw + (x - dx)];
+            if (m >= m1 && m >= m2) nms[i] = m;
+        }
+    }
 
-            double tangDeg = tangent[i] * 180.0 / kPi; // [-90, 90]
-            float wgt = std::sqrt(std::min(m, 1.0f));
-
-            if (std::abs(tangDeg) <= maxAngleDeg + 2.0) {
-                double roll = tangDeg;
-                int b = (int)std::llround((roll + maxAngleDeg) / binDeg);
-                if (b >= 0 && b < nBins) {
-                    histH[b] += wgt;
-                    totalH += wgt;
-                }
-            } else if (std::abs(tangDeg) >= 90.0 - (maxAngleDeg + 2.0)) {
-                // Deviation from vertical: vertical line direction is +/-90 degrees.
-                double roll = tangDeg > 0.0 ? tangDeg - 90.0 : tangDeg + 90.0;
-                int b = (int)std::llround((roll + maxAngleDeg) / binDeg);
-                if (b >= 0 && b < nBins) {
-                    histV[b] += wgt;
-                    totalV += wgt;
+    const float lowThr = 0.020f;
+    const float highThr = 0.050f;
+    std::vector<uint8_t> edge(n, 0);
+    std::vector<int> stack;
+    stack.reserve(n / 4);
+    for (size_t i = 0; i < n; ++i) {
+        if (nms[i] >= highThr) {
+            edge[i] = 1;
+            stack.push_back((int)i);
+        }
+    }
+    while (!stack.empty()) {
+        int idx = stack.back();
+        stack.pop_back();
+        int y = idx / sw, x = idx % sw;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int xx = x + dx, yy = y + dy;
+                if (xx < 1 || xx >= sw - 1 || yy < 1 || yy >= sh - 1) continue;
+                size_t j = (size_t)yy * sw + xx;
+                if (!edge[j] && nms[j] >= lowThr && nms[j] > 0.0f) {
+                    edge[j] = 1;
+                    stack.push_back((int)j);
                 }
             }
         }
     }
 
-    double sumWeighted = totalV + 0.55 * totalH;
-    if (sumWeighted <= 1e-3) return res;
+    // Group edge pixels into orientation-coherent chains, fit each chain with PCA.
+    // Weight long straight segments by length^2 so architecture wins over short clutter.
+    const double binDeg = 0.25;
+    const double histLimit = maxAngleDeg + 1.5;
+    int nBins = (int)std::llround(2.0 * histLimit / binDeg) + 1;
+    if (nBins < 3) nBins = 3;
+    std::vector<double> histV(nBins, 0.0), histH(nBins, 0.0);
+    const double cosCoherent = std::cos(20.0 * kPi / 180.0);
+    std::vector<uint8_t> visited(n, 0);
+    std::vector<int> q, pts;
+    q.reserve(1024);
+    pts.reserve(1024);
 
-    auto findPeak = [&](const std::vector<double>& hist, double& outAngle, double& outBest) {
-        double bestVal = 0.0;
-        int bestIdx = 0;
-        for (int b = 0; b < nBins; ++b) {
-            if (hist[b] > bestVal) {
-                bestVal = hist[b];
-                bestIdx = b;
+    for (int y0 = 2; y0 < sh - 2; ++y0) {
+        for (int x0 = 2; x0 < sw - 2; ++x0) {
+            size_t start = (size_t)y0 * sw + x0;
+            if (!edge[start] || visited[start]) continue;
+
+            q.clear();
+            pts.clear();
+            q.push_back((int)start);
+            visited[start] = 1;
+            double tx0 = tangX[start], ty0 = tangY[start];
+            while (!q.empty()) {
+                int idx = q.back();
+                q.pop_back();
+                pts.push_back(idx);
+                int y = idx / sw, x = idx % sw;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 2 || xx >= sw - 2 || yy < 2 || yy >= sh - 2) continue;
+                        size_t j = (size_t)yy * sw + xx;
+                        if (!edge[j] || visited[j]) continue;
+                        double dot = std::abs((double)tangX[j] * tx0 + (double)tangY[j] * ty0);
+                        if (dot >= cosCoherent) {
+                            visited[j] = 1;
+                            q.push_back((int)j);
+                        }
+                    }
+                }
+            }
+
+            int cnt = (int)pts.size();
+            if (cnt < 20) continue;
+            double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+            for (int idx : pts) {
+                double px = idx % sw;
+                double py = idx / sw;
+                sx += px; sy += py;
+                sxx += px * px; syy += py * py; sxy += px * py;
+            }
+            double inv = 1.0 / cnt;
+            double mx = sx * inv, my = sy * inv;
+            double cxx = sxx * inv - mx * mx;
+            double cyy = syy * inv - my * my;
+            double cxy = sxy * inv - mx * my;
+            double trace = cxx + cyy;
+            double det = cxx * cyy - cxy * cxy;
+            double disc = std::sqrt(std::max(0.0, trace * trace * 0.25 - det));
+            double l1 = trace * 0.5 + disc;
+            double l2 = std::max(1e-9, trace * 0.5 - disc);
+            if (l1 / l2 < 10.0) continue;
+
+            double length = std::sqrt(std::max(0.0, 12.0 * l1));
+            if (length < 45.0) continue;
+
+            double ang = 0.5 * std::atan2(2.0 * cxy, cxx - cyy) * 180.0 / kPi;
+            if (ang > 90.0) ang -= 180.0;
+            if (ang <= -90.0) ang += 180.0;
+
+            double weight = length * length;
+            if (std::abs(std::abs(ang) - 90.0) <= maxAngleDeg + 2.0) {
+                double roll = ang > 0.0 ? ang - 90.0 : ang + 90.0;
+                if (std::abs(roll) <= histLimit) {
+                    int b = (int)std::llround((roll + histLimit) / binDeg);
+                    if (b >= 0 && b < nBins) histV[b] += weight;
+                }
+            } else if (std::abs(ang) <= maxAngleDeg + 2.0) {
+                if (std::abs(ang) <= histLimit) {
+                    int b = (int)std::llround((ang + histLimit) / binDeg);
+                    if (b >= 0 && b < nBins) histH[b] += weight;
+                }
             }
         }
-        outBest = bestVal;
-        double sum = 0.0, wsum = 0.0;
-        for (int b = std::max(0, bestIdx - 3); b <= std::min(nBins - 1, bestIdx + 3); ++b) {
-            double w = std::max(0.0, hist[b] - 0.5 * bestVal);
-            sum += w * binAngles[b];
-            wsum += w;
-        }
-        outAngle = wsum > 1e-9 ? sum / wsum : binAngles[bestIdx];
-    };
-
-    double bestV = 0.0, angleV = 0.0, bestH = 0.0, angleH = 0.0;
-    findPeak(histV, angleV, bestV);
-    findPeak(histH, angleH, bestH);
-
-    // Decision policy:
-    // 1) Strong vertical + strong horizontal that agree -> use their weighted average.
-    // 2) They disagree: one axis is likely perspective/clutter. Choose the candidate
-    //    closer to level (conservative: avoids making an already-plumb frame crooked).
-    // 3) Only verticals are strong -> use verticals (verticals stay plumb under
-    //    upward/downward camera tilt, unlike converging horizontals).
-    // 4) Only horizontals are strong -> accept only if there is no vertical structure
-    //    in the frame, or the horizontal angle is small (<= 2 deg).
-    // 5) Otherwise leave untouched.
-    bool strongV = bestV >= 5.0;
-    bool strongH = bestH >= 8.0;
-    bool hasVerticalStructure = totalV >= 0.12 * totalH;
-
-    if (strongV && strongH) {
-        if (std::abs(angleV - angleH) <= 2.0) {
-            res.angleDeg = angleV;
-            res.confidence = std::min(1.0, std::max(bestV, bestH) / 18.0);
-        } else {
-            res.angleDeg = std::abs(angleV) <= std::abs(angleH) ? angleV : angleH;
-            res.confidence = std::min(1.0, std::max(bestV, bestH) / 28.0);
-        }
-        res.valid = true;
-    } else if (strongV && !strongH) {
-        res.angleDeg = angleV;
-        res.confidence = std::min(1.0, bestV / 18.0);
-        res.valid = true;
-    } else if (strongH && !hasVerticalStructure) {
-        res.angleDeg = angleH;
-        res.confidence = std::min(1.0, bestH / 18.0);
-        res.valid = true;
-    } else if (strongH && std::abs(angleH) <= 2.0) {
-        res.angleDeg = angleH;
-        res.confidence = std::min(1.0, bestH / 24.0);
-        res.valid = true;
-    } else {
-        res.angleDeg = 0.0;
-        res.confidence = std::min(0.25, std::max(bestV, bestH) / 40.0);
-        res.valid = false;
     }
 
-return res;
+    // Combine horizontal and vertical line evidence; verticals are weighted slightly
+    // higher because pitched-up/down shots skew horizontal lines by perspective.
+    std::vector<double> hist(nBins, 0.0), sm(nBins, 0.0);
+    for (int b = 0; b < nBins; ++b) hist[b] = histV[b] * 1.2 + histH[b];
+
+    double bestVal = 0.0;
+    int bestIdx = 0;
+    for (int b = 0; b < nBins; ++b) {
+        double v = hist[b];
+        if (b > 0) v += 0.25 * hist[b - 1];
+        if (b + 1 < nBins) v += 0.25 * hist[b + 1];
+        sm[b] = v;
+        if (v > bestVal) {
+            bestVal = v;
+            bestIdx = b;
+        }
+    }
+    if (bestVal < 6000.0) return res; // not enough long straight lines
+
+    double sum = 0.0, wsum = 0.0;
+    for (int b = std::max(0, bestIdx - 3); b <= std::min(nBins - 1, bestIdx + 3); ++b) {
+        double w = sm[b];
+        if (w < 0.55 * bestVal) w = 0.0;
+        double binAngle = -histLimit + b * binDeg;
+        sum += w * binAngle;
+        wsum += w;
+    }
+    double angle = wsum > 1e-9 ? sum / wsum : (-histLimit + bestIdx * binDeg);
+    // Soft threshold: suppress tiny residual angle noise.
+    angle = std::clamp(angle, -maxAngleDeg, maxAngleDeg);
+    if (std::abs(angle) < 0.08) angle = 0.0;
+
+    res.angleDeg = angle;
+    res.confidence = std::min(1.0, bestVal / 30000.0);
+    res.valid = true;
+    return res;
 }
 
 // Minimum scale needed to cover a W x H frame rotated by angleDeg around its center.
