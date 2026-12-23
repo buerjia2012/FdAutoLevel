@@ -126,8 +126,8 @@ static OfxStatus describe(OfxImageEffectHandle effect) {
     OfxPropertySetHandle effectProps = nullptr;
     if (gEffectHost->getPropertySet(effect, &effectProps) != kOfxStatOK || !effectProps) return kOfxStatFailed;
 
-    setStringProp(effectProps, kOfxPropLabel, 0, "Fd Auto Level");
-    setStringProp(effectProps, kOfxImageEffectPluginPropGrouping, 0, "Fd Tools");
+    setStringProp(effectProps, kOfxPropLabel, 0, "Fd 自动调平");
+    setStringProp(effectProps, kOfxImageEffectPluginPropGrouping, 0, "Fd 工具");
 
     setStringProp(effectProps, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
 
@@ -163,26 +163,26 @@ static OfxStatus describeInContext(OfxImageEffectHandle effect, OfxPropertySetHa
     OfxParamSetHandle paramSet = nullptr;
     if (gEffectHost->getParamSet(effect, &paramSet) != kOfxStatOK || !paramSet) return kOfxStatFailed;
 
-    defineBoolParam(paramSet, "autoLevel", "Auto Level", 1,
-                    "Detect the dominant near-horizontal line and rotate the frame to level it.");
-    defineDoubleParam(paramSet, "fineTune", "Fine Tune (deg)", 0.0, -15.0, 15.0,
-                      "Manual angle added after auto detection. Positive = counter-clockwise correction.");
-    defineDoubleParam(paramSet, "strength", "Level Strength", 1.0, 0.0, 1.0,
-                      "Blend factor applied to the detected angle. 0 = no auto correction.");
-    defineDoubleParam(paramSet, "smoothing", "Angle Smoothing", 0.70, 0.0, 0.95,
-                      "Temporal smoothing of the detected angle across sequential frames.");
-    defineBoolParam(paramSet, "autoZoom", "Auto Zoom to Fill", 1,
-                    "Automatically enlarge the image to hide the corners exposed by rotation.");
-    defineDoubleParam(paramSet, "zoom", "Extra Zoom", 1.0, 1.0, 2.0,
-                      "Additional zoom multiplier applied after auto zoom.");
-    defineDoubleParam(paramSet, "maxAngle", "Max Detect Angle (deg)", 10.0, 3.0, 20.0,
-                      "Maximum angle considered during automatic line detection.");
-    defineBoolParam(paramSet, "showGuides", "Show Guide Lines", 0,
-                    "Overlay two horizontal guide lines to check whether the image is level.");
+    defineBoolParam(paramSet, "autoLevel", "自动调平", 1,
+                    "自动检测画面倾斜角并旋转调平。");
+    defineDoubleParam(paramSet, "fineTune", "微调角度 (°)", 0.0, -15.0, 15.0,
+                      "在自动角度基础上手动增减角度，正值=逆时针校正。");
+    defineDoubleParam(paramSet, "strength", "调平强度", 1.0, 0.0, 1.0,
+                      "自动角度的采用比例，0=不自动校正。");
+    defineDoubleParam(paramSet, "smoothing", "角度平滑", 0.70, 0.0, 0.95,
+                      "相邻帧之间角度的平滑程度，越大越稳。");
+    defineBoolParam(paramSet, "autoZoom", "自动放大填满", 1,
+                    "自动放大画面，遮住旋转后露出的黑边。");
+    defineDoubleParam(paramSet, "zoom", "额外缩放", 1.0, 1.0, 2.0,
+                      "在自动放大基础上再额外缩放。");
+    defineDoubleParam(paramSet, "maxAngle", "最大检测角度 (°)", 10.0, 3.0, 20.0,
+                      "自动检测时考虑的最大倾斜角度。");
+    defineBoolParam(paramSet, "showGuides", "显示参考线", 0,
+                    "叠加两条水平参考线，方便确认画面是否水平。");
 
     gParamHost->paramDefine(paramSet, kOfxParamTypePage, "MainPage", &props);
     if (props) {
-        setStringProp(props, kOfxPropLabel, 0, "Fd Auto Level");
+        setStringProp(props, kOfxPropLabel, 0, "Fd 自动调平");
         const char* children[] = {"autoLevel", "fineTune", "strength", "smoothing",
                                   "autoZoom", "zoom", "maxAngle", "showGuides"};
         for (int i = 0; i < 8; ++i) {

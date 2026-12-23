@@ -3,7 +3,7 @@
 DaVinci Resolve 可加载的 OpenFX 自动水平调平插件（Windows x64），用于把手持拍摄中拍歪的镜头自动转正，并自动放大隐藏旋转露出的边角。
 
 插件 ID：`com.buerjia.FdAutoLevel`  
-Effects 面板位置：`Open FX → Fd Tools → Fd Auto Level`
+Effects 面板位置：`Open FX → Fd 工具 → Fd 自动调平`
 
 ## 功能
 
@@ -18,14 +18,14 @@ Effects 面板位置：`Open FX → Fd Tools → Fd Auto Level`
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `Auto Level` | 开 | 自动调平开关 |
-| `Fine Tune (deg)` | 0 | 手动附加角度，正值逆时针校正 |
-| `Level Strength` | 1.0 | 自动角度采用比例，0–1 |
-| `Angle Smoothing` | 0.70 | 相邻帧角度平滑系数，0–0.95 |
-| `Auto Zoom to Fill` | 开 | 自动放大遮住旋转黑边 |
-| `Extra Zoom` | 1.0 | 额外缩放倍率 |
-| `Max Detect Angle` | 10° | 参与检测的最大角度，3–20° |
-| `Show Guide Lines` | 关 | 显示两条水平参考线 |
+| `自动调平` | 开 | 自动调平开关 |
+| `微调角度 (°)` | 0 | 手动附加角度，正值逆时针校正 |
+| `调平强度` | 1.0 | 自动角度采用比例，0–1 |
+| `角度平滑` | 0.70 | 相邻帧角度平滑系数，0–0.95 |
+| `自动放大填满` | 开 | 自动放大遮住旋转黑边 |
+| `额外缩放` | 1.0 | 额外缩放倍率 |
+| `最大检测角度 (°)` | 10° | 参与检测的最大角度，3–20° |
+| `显示参考线` | 关 | 显示两条水平参考线 |
 
 ## 构建
 
@@ -68,10 +68,10 @@ C:\Program Files\Common Files\OFX\Plugins\FdAutoLevel.ofx.bundle
 
 ## 使用
 
-1. 重启 Resolve，在 Edit 或 Color 页打开 Effects → Open FX → Fd Tools → Fd Auto Level。
+1. 重启 Resolve，在 Edit 或 Color 页打开 Effects → Open FX → Fd 工具 → Fd 自动调平。
 2. 把效果拖到 V1 的素材片段上（不要拖到 V2 花字/调整层）。
-3. 一般保持默认参数即可；仰拍透视明显的镜头如果觉得角度过大，把 `Level Strength` 降到 0.5–0.8，或用 `Fine Tune` 手动补角度。
-4. 打开 `Show Guide Lines` 检查是否水平，确认后关闭。
+3. 一般保持默认参数即可；仰拍透视明显的镜头如果觉得角度过大，把 `调平强度` 降到 0.5–0.8，或用 `微调角度` 手动补角度。
+4. 打开 `显示参考线` 检查是否水平，确认后关闭。
 
 ## 说明与限制
 

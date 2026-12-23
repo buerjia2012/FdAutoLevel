@@ -7,7 +7,7 @@ $binDir = Join-Path $root "FdAutoLevel.ofx.bundle\Contents\Win64"
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 $dll = Join-Path $binDir "FdAutoLevel.ofx"
-& $Gcc -shared -O2 -std=c++17 -static -Wall -Wextra `
+& $Gcc -shared -O2 -std=c++17 -static -Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8 `
     -I (Join-Path $root "include") `
     -o $dll (Join-Path $root "FdAutoLevel.cpp")
 if ($LASTEXITCODE -ne 0) { throw "plugin build failed ($LASTEXITCODE)" }

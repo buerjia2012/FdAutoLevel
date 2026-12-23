@@ -5,9 +5,9 @@
     <key>CFBundleIdentifier</key>
     <string>com.buerjia.FdAutoLevel</string>
     <key>CFBundleName</key>
-    <string>Fd Auto Level</string>
+    <string>Fd 自动调平</string>
     <key>CFBundleDevelopmentRegion</key>
-    <string>English</string>
+    <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>FdAutoLevel.ofx</string>
     <key>CFBundleInfoDictionaryVersion</key>
